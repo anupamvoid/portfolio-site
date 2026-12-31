@@ -10,6 +10,7 @@ import {
   type FormEvent,
   type KeyboardEvent,
 } from "react";
+import ReactMarkdown from "react-markdown";
 
 // ─────────────────────────────────────────────────────────────
 // CONFIG
@@ -88,16 +89,51 @@ function extractAnswer(payload: unknown): string | null {
   return null;
 }
 
+function extractStreamText(payload: unknown): string {
+  if (typeof payload === "string") return payload;
+  if (Array.isArray(payload)) return payload.map(extractStreamText).join("");
+  if (!payload || typeof payload !== "object") return "";
+
+  const record = payload as Record<string, unknown>;
+  for (const key of [
+    "token",
+    "delta",
+    "text",
+    "content",
+    "response",
+    "answer",
+    "output",
+    "choices",
+  ]) {
+    const text = extractStreamText(record[key]);
+    if (text) return text;
+  }
+  return "";
+}
+
+function decodeStreamEvent(data: string): string {
+  if (data === "[DONE]") return "";
+  try {
+    return extractStreamText(JSON.parse(data));
+  } catch {
+    return data;
+  }
+}
+
 async function requestAnswer(
   endpoint: string,
   question: string,
   signal: AbortSignal,
+  onStream: (answer: string) => void,
 ): Promise<string> {
   let res: Response;
   try {
     res = await fetch(endpoint, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "text/event-stream, text/plain, application/json",
+      },
       body: JSON.stringify({ question }),
       signal,
     });
@@ -114,9 +150,8 @@ async function requestAnswer(
     );
   }
 
-  const raw = await res.text();
-
   if (!res.ok) {
+    const raw = await res.text();
     throw new RequestError(
       res.status === 429
         ? "Plenty of questions at once. Give it a moment, then try again."
@@ -125,23 +160,83 @@ async function requestAnswer(
     );
   }
 
-  // The API is documented to return a string. FastAPI sends it JSON-encoded
-  // ("..."), so decode that; fall back to the raw body for plain text.
-  let payload: unknown = raw;
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (typeof parsed === "string" || (parsed && typeof parsed === "object")) {
-      payload = parsed;
+  const contentType = res.headers.get("content-type")?.toLowerCase() ?? "";
+  if (contentType.includes("application/json") || contentType.includes("+json")) {
+    const raw = await res.text();
+    let payload: unknown = raw;
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (typeof parsed === "string" || (parsed && typeof parsed === "object")) {
+        payload = parsed;
+      }
+    } catch {
+      // Keep plain strings returned with a JSON content type readable.
     }
-  } catch {
-    /* plain text body */
-  }
 
-  const answer = extractAnswer(payload);
-  if (!answer) {
+    const answer = extractAnswer(payload);
+    if (answer) return answer;
     throw new RequestError(
       "The assistant answered in a format I couldn’t read. Try again.",
       `Unexpected response body: ${raw.slice(0, 300)}`,
+    );
+  }
+
+  const reader = res.body?.getReader();
+  if (!reader) {
+    throw new RequestError("The assistant returned an empty response.");
+  }
+
+  const decoder = new TextDecoder();
+  let answer = "";
+
+  if (contentType.includes("text/event-stream")) {
+    let buffer = "";
+    let eventData: string[] = [];
+
+    const dispatchEvent = () => {
+      if (eventData.length === 0) return;
+      const chunk = decodeStreamEvent(eventData.join("\n"));
+      eventData = [];
+      if (!chunk) return;
+      answer += chunk;
+      onStream(answer);
+    };
+
+    const processLine = (line: string) => {
+      const normalizedLine = line.endsWith("\r") ? line.slice(0, -1) : line;
+      if (normalizedLine === "") {
+        dispatchEvent();
+      } else if (normalizedLine.startsWith("data:")) {
+        eventData.push(normalizedLine.slice(5).replace(/^ /, ""));
+      }
+    };
+
+    while (true) {
+      const { done, value } = await reader.read();
+      buffer += decoder.decode(value, { stream: !done });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      for (const line of lines) processLine(line);
+      if (done) break;
+    }
+    if (buffer) processLine(buffer);
+    dispatchEvent();
+  } else {
+    while (true) {
+      const { done, value } = await reader.read();
+      const chunk = decoder.decode(value, { stream: !done });
+      if (chunk) {
+        answer += chunk;
+        onStream(answer);
+      }
+      if (done) break;
+    }
+  }
+
+  answer = answer.trim();
+  if (!answer) {
+    throw new RequestError(
+      "The assistant returned an empty response.",
     );
   }
   return answer;
@@ -215,6 +310,17 @@ export default function Chatbot({
       const controller = new AbortController();
       abortRef.current = controller;
       const isCurrent = () => abortRef.current === controller;
+      const botId = nextId.current++;
+      const updateBotMessage = (text: string) => {
+        setMessages((prev) => {
+          if (prev.some((message) => message.id === botId)) {
+            return prev.map((message) =>
+              message.id === botId ? { ...message, text } : message,
+            );
+          }
+          return [...prev, { id: botId, role: "bot", text }];
+        });
+      };
       let timedOut = false;
       const timer = window.setTimeout(() => {
         timedOut = true;
@@ -222,10 +328,16 @@ export default function Chatbot({
       }, REQUEST_TIMEOUT_MS);
 
       try {
-        const answer = await requestAnswer(endpoint, question, controller.signal);
+        const answer = await requestAnswer(
+          endpoint,
+          question,
+          controller.signal,
+          (partialAnswer) => {
+            if (isCurrent()) updateBotMessage(partialAnswer);
+          },
+        );
         if (!isCurrent()) return; // conversation was reset mid-flight
-        const id = nextId.current++;
-        setMessages((prev) => [...prev, { id, role: "bot", text: answer }]);
+        updateBotMessage(answer);
       } catch (err) {
         if (!isCurrent()) return;
         console.error("[Chatbot] request failed:", err);
@@ -446,7 +558,9 @@ export default function Chatbot({
             ) : (
               <div key={m.id} className="cb-turn">
                 <span className="cb-who">Reply</span>
-                <p className="cb-bot">{m.text}</p>
+                <div className="cb-bot">
+                  <ReactMarkdown>{m.text}</ReactMarkdown>
+                </div>
               </div>
             ),
           )}
@@ -574,7 +688,23 @@ const CSS = `
 .cb-turn--user{align-items:flex-end;text-align:right}
 .cb-who{font-family:var(--font-mono);font-size:9px;letter-spacing:.16em;text-transform:uppercase;color:var(--color-muted)}
 .cb-user{max-width:90%;font-family:var(--font-serif);font-size:19px;font-style:italic;line-height:1.35;color:var(--color-text);white-space:pre-wrap;overflow-wrap:anywhere}
-.cb-bot{padding-left:14px;border-left:1px solid var(--color-accent);font-family:var(--font-sans);font-size:14.5px;font-weight:400;line-height:1.75;letter-spacing:.005em;color:var(--color-text);white-space:pre-wrap;overflow-wrap:anywhere}
+.cb-bot{padding-left:14px;border-left:1px solid var(--color-accent);font-family:var(--font-sans);font-size:14.5px;font-weight:400;line-height:1.75;letter-spacing:.005em;color:var(--color-text);overflow-wrap:anywhere}
+.cb-bot > :first-child{margin-top:0}
+.cb-bot > :last-child{margin-bottom:0}
+.cb-bot p{margin:0 0 .75em;white-space:pre-wrap}
+.cb-bot h1,.cb-bot h2,.cb-bot h3,.cb-bot h4,.cb-bot h5,.cb-bot h6{margin:.8em 0 .35em;font-family:var(--font-serif);font-weight:500;line-height:1.25;color:var(--color-text)}
+.cb-bot h1{font-size:1.45em}
+.cb-bot h2{font-size:1.3em}
+.cb-bot h3,.cb-bot h4,.cb-bot h5,.cb-bot h6{font-size:1.12em}
+.cb-bot strong{font-weight:700;color:var(--color-text)}
+.cb-bot em{font-style:italic}
+.cb-bot ul,.cb-bot ol{margin:.4em 0 .8em;padding-left:1.5em}
+.cb-bot li+li{margin-top:.25em}
+.cb-bot blockquote{margin:.5em 0;padding-left:12px;border-left:2px solid var(--color-divider);color:var(--color-muted)}
+.cb-bot code{padding:.1em .3em;background:var(--color-surface);font-family:var(--font-mono);font-size:.9em}
+.cb-bot pre{margin:.6em 0;padding:10px;overflow-x:auto;background:var(--color-surface)}
+.cb-bot pre code{padding:0;background:none}
+.cb-bot a{color:var(--color-accent-deep);text-decoration:underline;text-underline-offset:2px}
 .cb-wait{color:var(--color-muted);font-family:var(--font-mono);font-size:11px;letter-spacing:.12em;text-transform:uppercase}
 .cb-caret{display:inline-block;width:7px;height:1em;margin-left:6px;vertical-align:-2px;background:var(--color-accent-deep);animation:cb-blink 1s steps(1) infinite}
 
