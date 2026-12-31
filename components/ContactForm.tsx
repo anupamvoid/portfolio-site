@@ -1,28 +1,34 @@
 // components/ContactForm.tsx
 "use client";
 
-import { useActionState } from "react";
-import { useFormStatus } from "react-dom";
+import { useState, type FormEvent } from "react";
 import { submitContactForm, type FormState } from "@/app/actions";
 
 const initialState: FormState = { success: false };
 
-function SubmitButton() {
-  const { pending } = useFormStatus();
-  return (
-    <button
-      type="submit"
-      disabled={pending}
-      className="btn-primary"
-      style={{ opacity: pending ? 0.5 : 1, cursor: pending ? "wait" : "pointer" }}
-    >
-      {pending ? "Sending..." : "Send Message →"}
-    </button>
-  );
-}
-
 export default function ContactForm() {
-  const [state, formAction] = useActionState(submitContactForm, initialState);
+  const [state, setState] = useState(initialState);
+  const [pending, setPending] = useState(false);
+
+  async function handleSubmit(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if (pending) return;
+
+    const formData = new FormData(e.currentTarget);
+    setState(initialState);
+    setPending(true);
+    try {
+      setState(await submitContactForm(initialState, formData));
+    } catch (error) {
+      console.error("[ContactForm] submission failed:", error);
+      setState({
+        success: false,
+        error: "We couldn’t send your message. Please try again.",
+      });
+    } finally {
+      setPending(false);
+    }
+  }
 
   if (state.success) {
     return (
@@ -47,7 +53,7 @@ export default function ContactForm() {
   }
 
   return (
-    <form action={formAction} noValidate>
+    <form onSubmit={handleSubmit} noValidate>
       <div style={{ display: "flex", flexDirection: "column", gap: "32px" }}>
         <div>
           <input
@@ -82,7 +88,17 @@ export default function ContactForm() {
           />
         </div>
         <div style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
-          <SubmitButton />
+          <button
+            type="submit"
+            disabled={pending}
+            className="btn-primary"
+            style={{
+              opacity: pending ? 0.5 : 1,
+              cursor: pending ? "wait" : "pointer",
+            }}
+          >
+            {pending ? "Sending..." : "Send Message →"}
+          </button>
           {state.error && (
             <p
               style={{
