@@ -1,7 +1,9 @@
+// next.config.ts
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  /* config options here */
+  // Strict mode for catching React issues early
+  reactStrictMode: true,
 };
 
 export default nextConfig;

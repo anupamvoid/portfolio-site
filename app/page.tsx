@@ -5,6 +5,7 @@ import { useState } from "react";
 import ThemeToggle from "@/components/ThemeToggle";
 import ContactForm from "@/components/ContactForm";
 import CalendlyCTA from "@/components/CalendlyCTA";
+import Chatbot from "@/components/Chatbot";
 
 // ─────────────────────────────────────────────────────────────
 // DATA
@@ -835,6 +836,9 @@ export default function Home() {
           </div>
         </div>
       </footer>
+
+      {/* ══ CHATBOT (floating, bottom-right) ═════════════════ */}
+      <Chatbot />
     </>
   );
 }
